@@ -1,0 +1,22 @@
+# One web service: commerce API + MCP server (/mcp) + Genie web app.
+services:
+  - type: web
+    name: twiggy
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
+      - key: DATABASE_URL
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
+      - key: SIM_SECONDS_PER_MINUTE
+        value: "2"
