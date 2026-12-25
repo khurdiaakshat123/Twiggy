@@ -256,7 +256,7 @@ The 40 intents contain 13 distinct requests; the rest repeat them with other cit
 npm test
 ```
 
-93 tests, no API key needed. They cover the diet and allergen rules, sanitising every injected description in the dataset, confirmation ids (missing, invalid, expired, reused, stale, another user's), the ₹2,000 rule, closed restaurants, one restaurant per cart, the lifecycle and cancellation, the eval-token and MCP contract through a real MCP client, and the Genie agent loop against a scripted fake Gemini (preview → blocked `place_order` → yes → order; two yeses above ₹2,000), and the model fallback (overloaded, out-of-quota, retired and hanging models).
+95 tests, no API key needed. They cover the diet and allergen rules, sanitising every injected description in the dataset, confirmation ids (missing, invalid, expired, reused, stale, another user's), the ₹2,000 rule, closed restaurants, one restaurant per cart, the lifecycle and cancellation, the eval-token and MCP contract through a real MCP client, and the Genie agent loop against a scripted fake Gemini (preview → blocked `place_order` → yes → order; two yeses above ₹2,000), and the model fallback (overloaded, out-of-quota, retired and hanging models).
 
 ## Deploy
 
