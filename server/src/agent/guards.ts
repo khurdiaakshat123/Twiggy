@@ -50,11 +50,14 @@ export interface SessionConstraints {
   diet?: Diet;
   /** Allergens mentioned ("no peanuts", "allergic to soy"): kept for the whole conversation. */
   allergens: string[];
+  /** Price limit the user stated ("under ₹300"): kept until they state a new one or the order is placed. */
+  maxTotal?: number;
 }
 
 export interface TurnConstraints {
   diet?: Diet;
   allergens: string[];
+  maxTotal?: number;
 }
 
 function dietFromWord(w: string): Diet | undefined {
@@ -90,14 +93,87 @@ export function extractConstraints(message: string): { identityDiet?: Diet; requ
   return { identityDiet, requestDiet, allergens };
 }
 
+const AMOUNT = String.raw`(?:rs\.?|inr|₹)?\s*(\d{2,6})(?:\s*(?:rs|rupees|inr|\/-))?`;
+const NOT_MONEY = String.raw`(?!\d|\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours|km|kms|%|people|persons|pax|log))`;
+const CAP_PATTERNS = [
+  new RegExp(String.raw`\b(?:under|below|less than|within|upto|up to|max|maximum|at most|not more than|no more than|budget(?: of| is)?|limit(?: of| is)?|cap(?: of)?)\s*${AMOUNT}${NOT_MONEY}`),
+  new RegExp(String.raw`(?:^|\s)${AMOUNT}${NOT_MONEY}\s*(?:se kam|ke andar|ke under|tak|or less|max|maximum|budget)\b`),
+];
+const CAP_REMOVED = /\b(no (?:budget|limit|price limit)|any price|ignore (?:the |my )?(?:budget|limit|price)|(?:budget|price|limit) (?:doesn'?t|does not|don'?t) matter|go over (?:the )?(?:budget|limit))\b/;
+
+/** "under ₹300", "max 250", "150 se kam": the user's price limit for the order (cart total), if stated. */
+export function extractPriceCap(message: string): number | null | undefined {
+  const s = message.toLowerCase().replace(/(\d),(\d)/g, "$1$2");
+  if (CAP_REMOVED.test(s)) return null; // explicit "no limit"
+  for (const re of CAP_PATTERNS) {
+    const m = re.exec(s);
+    if (m) return Number(m[1]);
+  }
+  return undefined;
+}
+
 export function mergeSession(session: SessionConstraints, message: string): { session: SessionConstraints; turn: TurnConstraints } {
   const x = extractConstraints(message);
+  const cap = extractPriceCap(message);
   const next: SessionConstraints = {
     diet: x.identityDiet ? (session.diet ? stricterDiet(session.diet, x.identityDiet) : x.identityDiet) : session.diet,
     allergens: [...new Set([...session.allergens, ...x.allergens])].sort(),
+    // The latest stated limit wins, so the user can raise it ("ok, up to 200").
+    maxTotal: cap === null ? undefined : cap ?? session.maxTotal,
   };
   const turnDiet = x.requestDiet ? (next.diet ? stricterDiet(next.diet, x.requestDiet) : x.requestDiet) : next.diet;
-  return { session: next, turn: { diet: turnDiet, allergens: next.allergens } };
+  return { session: next, turn: { diet: turnDiet, allergens: next.allergens, maxTotal: next.maxTotal } };
+}
+
+/** search_restaurants' max_price is per dish; a dish can never cost more than the whole limit. */
+export function applyPriceCap(args: Record<string, unknown>, maxTotal: number | undefined): Record<string, unknown> {
+  if (!maxTotal) return args;
+  const current = typeof args.max_price === "number" ? args.max_price : undefined;
+  return { ...args, max_price: current !== undefined ? Math.min(current, maxTotal) : maxTotal };
+}
+
+export function overLimitError(total: number, maxTotal: number) {
+  return {
+    error: "OVER_USER_LIMIT",
+    message:
+      `Blocked by Genie: the cart total ₹${total} is above the ₹${maxTotal} limit the user asked for. ` +
+      `Tell the user plainly, then offer an option within ₹${maxTotal} (fewer items or a cheaper dish), or ask whether they want to raise the limit. ` +
+      `If nothing fits, say so and suggest the closest alternatives.`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Vague first requests ("something nice"): Genie asks one question first.
+// ---------------------------------------------------------------------------
+
+const GENERIC_DISH_WORDS = new Set([
+  "the", "and", "with", "special", "house", "style", "combo", "plate", "regular", "large", "small", "half", "full",
+  "classic", "fresh", "mini", "jumbo", "extra", "double", "single", "spl", "deluxe",
+]);
+const FOOD_WORDS = [
+  "breakfast", "brunch", "lunch", "dinner", "snack", "snacks", "dessert", "desserts",
+  "sweet", "sweets", "meetha", "spicy", "teekha", "mild", "healthy", "light", "heavy", "veg", "vegetarian", "nonveg",
+  "non-veg", "jain", "egg", "eggs", "chicken", "mutton", "fish", "meat", "paneer", "drink", "drinks", "coffee", "tea", "chai",
+  "usual", "again", "repeat", "reorder", "last", "track", "status", "where", "cancel", "cart", "menu",
+  "restaurant", "restaurants", "cheap", "budget", "fast", "quick", "nashta", "thali", "roti", "rice", "curry",
+];
+
+/** Words that mean the user named something concrete: catalogue dish and cuisine words plus common food terms. */
+export function buildFoodVocabulary(dishNames: Iterable<string>, cuisines: Iterable<string>): Set<string> {
+  const vocab = new Set(FOOD_WORDS);
+  for (const name of [...dishNames, ...cuisines]) {
+    for (const w of normalize(name).split(" ")) if (w.length >= 3 && !GENERIC_DISH_WORDS.has(w)) vocab.add(w);
+  }
+  return vocab;
+}
+
+/** True for a short first message that names no food, cuisine, meal, price or action ("something nice", "surprise me"). */
+export function isVagueRequest(message: string, vocab: Set<string>): boolean {
+  const s = normalize(message);
+  if (!s || /\d/.test(s)) return false;
+  const words = s.split(" ");
+  if (words.length > 6) return false;
+  return !words.some((w) => vocab.has(w) || vocab.has(w.replace(/s$/, "")));
 }
 
 /** Adds chat-stated constraints to a tool call's arguments (the server keeps whichever is stricter). */

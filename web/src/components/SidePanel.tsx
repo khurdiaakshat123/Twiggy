@@ -139,7 +139,7 @@ export function OrderTracker({ order, onCancelled }: { order: Order | null; onCa
           {FLOW.map((s, i) => {
             const at = order.timeline.find((t) => t.status === s)?.at;
             return (
-              <li key={s} className={i < idx ? "done" : i === idx ? "current" : ""}>
+              <li key={s} className={i < idx || order.status === "DELIVERED" ? "done" : i === idx ? "current" : ""}>
                 <span className="step-dot" />
                 <span>{STATUS_LABEL[s]}</span>
                 {at && <span className="muted small">{new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>}

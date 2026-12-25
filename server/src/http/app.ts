@@ -73,7 +73,7 @@ export function createApp(db: Db) {
   // -------------------------------------------------------------------------
   // Meta
   // -------------------------------------------------------------------------
-  app.get("/api/health", (_req, res) => res.json({ ok: true, db: db.kind, model: config.geminiModel, genie: !!config.geminiApiKey }));
+  app.get("/api/health", (_req, res) => res.json({ ok: true, db: db.kind, model: config.geminiModel, models: config.geminiModels, genie: !!config.geminiApiKey }));
   app.get("/api/meta", (_req, res) =>
     res.json({
       cities: CITIES,
@@ -195,6 +195,11 @@ export function createApp(db: Db) {
     const emit = (e: GenieEvent) => {
       if (!res.writableEnded) sseSend(res, e.type, e);
     };
+    // Keep-alive while Gemini is slow or rate-limited (a retry can wait over a minute), so
+    // browsers, proxies and HTTP clients don't drop the stream as idle.
+    const ping = setInterval(() => {
+      if (!res.writableEnded) res.write(": ping\n\n");
+    }, 15_000);
     try {
       await runGenieTurn({
         db,
@@ -208,6 +213,8 @@ export function createApp(db: Db) {
     } catch (e) {
       console.error("[genie]", e);
       emit({ type: "error", message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      clearInterval(ping);
     }
     res.end();
   }));

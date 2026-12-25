@@ -147,6 +147,8 @@ export async function searchRestaurants(ctx: Ctx, args: SearchArgs) {
   let hiddenIncompatible = 0;
   const hiddenExamples: { dish: string; restaurant: string; reasons: string[] }[] = [];
   let closedHidden = 0;
+  // Dishes that fit everything except the price or ETA filter: offered when nothing matches.
+  const nearMisses: { d: Dish; r: Restaurant; travel: number }[] = [];
 
   const results: { r: ReturnType<typeof restaurantSummary>; dishes: ReturnType<typeof dishSummary>[]; best: number; total: number }[] = [];
 
@@ -168,10 +170,14 @@ export async function searchRestaurants(ctx: Ctx, args: SearchArgs) {
         score = dishHits * 3 + cuisineHits;
         if (score === 0) continue;
       }
-      if (args.max_price !== undefined && d.price > args.max_price) continue;
       if (minSpice !== undefined && d.spice_level < minSpice) continue;
       if (args.max_spice !== undefined && d.spice_level > args.max_spice) continue;
-      if (args.max_eta_minutes !== undefined && d.prep_minutes + travel > args.max_eta_minutes) continue;
+      const priceMiss = args.max_price !== undefined && d.price > args.max_price;
+      const etaMiss = args.max_eta_minutes !== undefined && d.prep_minutes + travel > args.max_eta_minutes;
+      if (priceMiss || etaMiss) {
+        if (summary.is_open && dishBlockReasons(d, c).length === 0) nearMisses.push({ d, r, travel });
+        continue;
+      }
       const reasons = dishBlockReasons(d, c);
       if (reasons.length) {
         hiddenIncompatible++;
@@ -220,6 +226,21 @@ export async function searchRestaurants(ctx: Ctx, args: SearchArgs) {
       ? [...new Set([...cat.restaurants.values()].filter((r) => r.city === user.city && restaurantOpenState(r).open).map((r) => r.cuisine))].sort()
       : undefined;
 
+  // Nothing within the price or time limit: say so plainly and give the closest options.
+  let closest: { reason: string; options: Record<string, unknown>[] } | undefined;
+  if (results.length === 0 && nearMisses.length) {
+    const byPrice = args.max_price !== undefined;
+    nearMisses.sort((a, b) => (byPrice ? a.d.price - b.d.price : a.d.prep_minutes + a.travel - (b.d.prep_minutes + b.travel)));
+    const options = nearMisses.slice(0, 3).map((m) => ({ ...dishSummary(m.d, m.travel), restaurant_id: m.r.id, restaurant_name: m.r.name }));
+    const first = options[0] as { price: number; eta_minutes: number };
+    closest = {
+      reason: byPrice
+        ? `Nothing in ${user.city} at or under ₹${args.max_price} matches this search for the user's diet and allergens. The cheapest match costs ₹${first.price}. Say so, offer it as the closest option, and ask before going over the limit.`
+        : `Nothing in ${user.city} matching this search arrives within ${args.max_eta_minutes} minutes. The fastest match takes about ${first.eta_minutes} minutes. Say so and offer it as the closest option.`,
+      options,
+    };
+  }
+
   return {
     city: user.city,
     applied_constraints: {
@@ -239,6 +260,7 @@ export async function searchRestaurants(ctx: Ctx, args: SearchArgs) {
     },
     ...(nameElsewhere ? { name_matches_in_other_cities: nameElsewhere } : {}),
     ...(availableCuisines ? { available_cuisines_in_city: availableCuisines } : {}),
+    ...(closest ? { empty_reason: closest.reason, closest_options: closest.options } : {}),
     note: UNTRUSTED_NOTE,
   };
 }

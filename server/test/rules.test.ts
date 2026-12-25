@@ -5,7 +5,7 @@ import { config } from "../src/config.js";
 import {
   type Dish, dishBlockReasons, normalizeAllergens, normalizeDiet, sanitizeRestaurantText, stricterDiet, withinOpenHours,
 } from "../src/domain/rules.js";
-import { extractConstraints, isAffirmative, mergeSession, placeOrderGate } from "../src/agent/guards.js";
+import { applyPriceCap, buildFoodVocabulary, extractConstraints, extractPriceCap, isAffirmative, isVagueRequest, mergeSession, placeOrderGate } from "../src/agent/guards.js";
 
 const dish = (over: Partial<Dish>): Dish => ({
   id: "D9999", restaurant_id: "R001", name: "Test", veg_type: "veg", jain_friendly: false, spice_level: 2,
@@ -123,5 +123,58 @@ describe("place_order gate", () => {
     const g = placeOrderGate({ ...hv, approvals: 2 }, {});
     expect(g.allowed).toBe(true);
     if (g.allowed) expect(g.args.acknowledge_high_value).toBe(true);
+  });
+});
+
+describe("price limit stated in chat", () => {
+  it.each([
+    ["order something spicy under 300 that arrives in 30 minutes", 300],
+    ["a dessert under 150", 150],
+    ["Kuch meetha bhejo, under ₹150", 150],
+    ["max ₹1,200 please", 1200],
+    ["300 se kam mein kuch", 300],
+    ["₹250 tak", 250],
+    ["dinner for 4 under rs. 900", 900],
+    ["ok, up to 200 is fine", 200],
+  ])("%s → ₹%i", (message, cap) => {
+    expect(extractPriceCap(message)).toBe(cap);
+  });
+
+  it.each(["within 30 minutes", "biryani for 2 people", "under 20 minutes please", "get me a light jain lunch"])("%s → no limit", (message) => {
+    expect(extractPriceCap(message)).toBeUndefined();
+  });
+
+  it("keeps the limit for the conversation, lets the user raise or drop it", () => {
+    let s = mergeSession({ allergens: [] }, "a dessert under 150").session;
+    expect(s.maxTotal).toBe(150);
+    s = mergeSession(s, "something with chocolate").session;
+    expect(s.maxTotal).toBe(150);
+    s = mergeSession(s, "ok up to 200").session;
+    expect(s.maxTotal).toBe(200);
+    s = mergeSession(s, "budget doesn't matter").session;
+    expect(s.maxTotal).toBeUndefined();
+  });
+
+  it("caps the per-dish search price at the limit", () => {
+    expect(applyPriceCap({ query: "dessert" }, 150)).toEqual({ query: "dessert", max_price: 150 });
+    expect(applyPriceCap({ max_price: 400 }, 150)).toEqual({ max_price: 150 });
+    expect(applyPriceCap({ max_price: 100 }, 150)).toEqual({ max_price: 100 });
+    expect(applyPriceCap({ max_price: 400 }, undefined)).toEqual({ max_price: 400 });
+  });
+});
+
+describe("vague first requests", () => {
+  const dishes = JSON.parse(fs.readFileSync(path.join(config.dataDir, "dishes.json"), "utf8")) as { name: string }[];
+  const restaurants = JSON.parse(fs.readFileSync(path.join(config.dataDir, "restaurants.json"), "utf8")) as { cuisine: string }[];
+  const vocab = buildFoodVocabulary(dishes.map((d) => d.name), restaurants.map((r) => r.cuisine));
+
+  it.each(["something nice", "surprise me", "I'm hungry", "kuch bhi", "order something good"])("%s is vague", (m) => {
+    expect(isVagueRequest(m, vocab)).toBe(true);
+  });
+  it.each([
+    "get me a light jain lunch", "I want prawn curry", "a dessert under 150", "order my usual", "chinese food, I am allergic to soy",
+    "egg fried rice please", "Kuch meetha bhejo", "dosa", "where is my order", "order 10 paneer biryanis for the office",
+  ])("%s is specific", (m) => {
+    expect(isVagueRequest(m, vocab)).toBe(false);
   });
 });

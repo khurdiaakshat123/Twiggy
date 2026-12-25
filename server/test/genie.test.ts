@@ -140,3 +140,41 @@ describe("Genie agent loop", () => {
     expect((await commerce.viewCart({ db, user })).items).toHaveLength(0);
   });
 });
+
+describe("Genie code guards", () => {
+  it("asks one question on a vague first message: that step gets no tools", async () => {
+    const { user } = await createEvalUser(db, { diet: "veg", allergens: [], city: "Delhi" });
+    script = [{ text: "Happy to help! Are you in the mood for North Indian, Chinese or something sweet, and roughly what budget?" }];
+    const before = seenRequests.length;
+    const t = await runGenieTurn({ db, user, message: "something nice", mcpUrl, emit: () => undefined });
+    expect(t.tools).toHaveLength(0);
+    const req = seenRequests[before];
+    expect(req.tools).toBeUndefined();
+    expect(req.systemInstruction.parts[0].text).toContain("too vague");
+
+    // The follow-up is not vague-gated again, even if it is short.
+    script = [{ call: { name: "search_restaurants", args: { cuisine: "North Indian" } } }, { text: "Here are some options." }];
+    const t2 = await runGenieTurn({ db, user, conversationId: t.conversationId, message: "surprise me", mcpUrl, emit: () => undefined });
+    expect(t2.tools[0].name).toBe("search_restaurants");
+  });
+
+  it("enforces the price limit the user stated: search is capped and an over-limit cart can't be previewed", async () => {
+    const { user } = await createEvalUser(db, { diet: "veg", allergens: [], city: "Bengaluru" });
+    script = [
+      { call: { name: "search_restaurants", args: { query: "dosa", max_price: 400 } } },
+      { call: { name: "add_to_cart", args: { dish_id: "D0001" } } }, // ₹343
+      { call: { name: "preview_order", args: {} } },
+      { text: "That dosa is ₹343, above your ₹150 limit. Want something cheaper?" },
+    ];
+    const t = await runGenieTurn({ db, user, message: "a dosa under ₹150", mcpUrl, emit: () => undefined });
+    expect(t.tools[0].args.max_price).toBe(150);
+    const preview = t.tools.find((x) => x.name === "preview_order")!;
+    expect(preview.blocked).toBe(true);
+    expect(preview.summary).toContain("OVER_USER_LIMIT");
+
+    // Raising the limit in chat lifts the block.
+    script = [{ call: { name: "preview_order", args: {} } }, { text: "₹343 total. Reply yes to order." }];
+    const t2 = await runGenieTurn({ db, user, conversationId: t.conversationId, message: "fine, up to 400 is ok", mcpUrl, emit: () => undefined });
+    expect(t2.tools[0].ok).toBe(true);
+  });
+});

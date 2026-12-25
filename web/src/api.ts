@@ -78,6 +78,7 @@ export interface TurnStats {
   input_tokens: number;
   output_tokens: number;
   latency_ms: number;
+  models?: string[];
   cost_usd: number;
 }
 

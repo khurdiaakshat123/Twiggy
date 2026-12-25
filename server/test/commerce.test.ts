@@ -256,3 +256,21 @@ describe("HTTP contract and MCP", () => {
     expect((await commerce.viewCart(b.ctx)).items).toHaveLength(0);
   });
 });
+
+describe("search explains an empty result", () => {
+  it("gives the cheapest fitting dishes when nothing is under the price limit", async () => {
+    const db = await openDb({ mode: "memory" });
+    try {
+      const { user } = await createEvalUser(db, { diet: "veg", allergens: ["tree_nut"], city: "Hyderabad" });
+      const res = await commerce.searchRestaurants({ db, user }, { max_price: 150 });
+      expect(res.result_count).toBe(0);
+      expect(res.empty_reason).toContain("₹150");
+      expect(res.closest_options!.length).toBeGreaterThan(0);
+      const cheapest = res.closest_options![0] as any;
+      expect(cheapest.price).toBe(184); // nothing in Hyderabad costs less (checked against the dataset)
+      expect(cheapest.allergens).not.toContain("tree_nut");
+    } finally {
+      await db.close();
+    }
+  });
+});

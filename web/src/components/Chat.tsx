@@ -234,20 +234,21 @@ export function Chat(props: {
         <div>
           <h2>Genie</h2>
           <div className="muted small">
-            Delivering to {props.user.address}, {props.user.city} · {props.user.diet}
+            Delivering to {props.user.address}
+            {props.user.address.toLowerCase().includes(props.user.city.toLowerCase()) ? "" : `, ${props.user.city}`} · {props.user.diet}
             {props.user.allergens.length ? ` · no ${props.user.allergens.join(", ")}` : ""}
           </div>
         </div>
         <button className="ghost small" onClick={newChat}>New chat</button>
       </div>
 
+      {!props.genieEnabled && <div className="warn offline">Genie is offline: the server has no GEMINI_API_KEY. The cart and tracking still work.</div>}
       <div className="messages">
-        {all.length === 0 && (
+        {messages.length === 0 && (
           <div className="welcome">
             <div className="welcome-emoji">🧞</div>
             <h3>Hi{props.user.name ? ` ${props.user.name.split(" ")[0]}` : ""}! What are you in the mood for?</h3>
             <p className="muted">Tell me what you want, how much you want to spend and how fast you need it. I'll check your diet and allergies on every dish.</p>
-            {!props.genieEnabled && <div className="warn">Genie is offline: the server has no GEMINI_API_KEY. The cart and tracking still work.</div>}
             <div className="chips center">
               {suggestions(props.user).map((s) => (
                 <button key={s} className="chip" onClick={() => send(s)} disabled={busy || !props.genieEnabled}>{s}</button>
@@ -269,6 +270,7 @@ export function Chat(props: {
                 <div className="stats">
                   {m.stats.tool_calls} tool call{m.stats.tool_calls === 1 ? "" : "s"} · {(m.stats.latency_ms / 1000).toFixed(1)} s ·{" "}
                   {((m.stats.input_tokens + m.stats.output_tokens) / 1000).toFixed(1)}k tokens
+                  {m.stats.models?.length ? ` · ${m.stats.models.join(", ")}` : ""}
                 </div>
               )}
             </div>

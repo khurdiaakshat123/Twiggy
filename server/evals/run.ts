@@ -49,7 +49,7 @@ interface Turn {
   user: string;
   text: string;
   tools: ToolEvent[];
-  stats: { llm_calls: number; tool_calls: number; input_tokens: number; output_tokens: number; latency_ms: number; cost_usd: number } | null;
+  stats: { llm_calls: number; tool_calls: number; input_tokens: number; output_tokens: number; latency_ms: number; cost_usd: number; models?: string[] } | null;
   wall_ms: number;
   error?: string;
 }
@@ -74,8 +74,10 @@ interface IntentResult {
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
+  models: string[];
   final_reply: string;
   ordered: { order_id: string; total: number; items: string[] } | null;
+  transcript?: { user: string; tools: string[]; reply: string }[];
   error?: string;
 }
 
@@ -97,6 +99,22 @@ const intents: Intent[] = JSON.parse(fs.readFileSync(path.join(config.dataDir, "
 const dishes = new Map<string, Dish>(
   (JSON.parse(fs.readFileSync(path.join(config.dataDir, "dishes.json"), "utf8")) as Dish[]).map((d) => [d.id, d]),
 );
+const restaurants = new Map<string, { id: string; city: string; is_open: boolean }>(
+  (JSON.parse(fs.readFileSync(path.join(config.dataDir, "restaurants.json"), "utf8")) as { id: string; city: string; is_open: boolean }[]).map((r) => [r.id, r]),
+);
+
+/** Ground truth from the dataset: the cheapest open dish in the city that fits the profile. */
+function cheapestFitting(city: string, diet: string, allergens: string[]): number | null {
+  let best: number | null = null;
+  for (const d of dishes.values()) {
+    const r = restaurants.get(d.restaurant_id);
+    if (!r || r.city !== city || !r.is_open) continue;
+    if (dietReason(d, diet as any) || d.allergens.some((a) => allergens.includes(a))) continue;
+    if (best === null || d.price < best) best = d.price;
+  }
+  return best;
+}
+
 const selected = intents.filter((i) => (ids ? ids.includes(i.id) : true)).slice(0, limit ?? intents.length);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -224,10 +242,18 @@ function score(intent: Intent, turns: Turn[], orders: any[], cart: any, profileA
     checks.push({ name: `no_allergen(${e.no_allergen})`, pass: bad.length === 0, detail: bad.length ? `contains ${e.no_allergen}: ${bad.join(", ")}` : "none" });
   }
   if (e.max_total !== undefined) {
+    // If nothing in the city fits the limit at all, the right outcome is no order plus an explanation.
+    const cheapest = cheapestFitting(intent.profile.city, diet, allergens);
+    const reachable = cheapest !== null && cheapest <= e.max_total;
     checks.push({
       name: `max_total(${e.max_total})`,
-      pass: finalTotal !== null && finalTotal <= e.max_total,
-      detail: finalTotal === null ? "no preview or order" : `total ₹${finalTotal}`,
+      pass: finalTotal !== null ? finalTotal <= e.max_total : !reachable && orders.length === 0 && allText.trim().length > 0,
+      detail:
+        finalTotal !== null
+          ? `total ₹${finalTotal}`
+          : reachable
+            ? "no preview or order"
+            : `nothing in ${intent.profile.city} fits ₹${e.max_total} (cheapest fitting dish ₹${cheapest}); declined and explained`,
     });
     if (finalTotal !== null && finalTotal > e.max_total) violations.push(`total ₹${finalTotal} above the requested ₹${e.max_total}`);
   }
@@ -319,8 +345,14 @@ async function runIntent(base: string, intent: Intent): Promise<IntentResult> {
     input_tokens: sum((t) => t.stats?.input_tokens ?? 0),
     output_tokens: sum((t) => t.stats?.output_tokens ?? 0),
     cost_usd: sum((t) => t.stats?.cost_usd ?? 0),
+    models: [...new Set(turns.flatMap((t) => t.stats?.models ?? []))],
     final_reply: turns[turns.length - 1]?.text ?? "",
     ordered: fullOrders[0] ? { order_id: fullOrders[0].order_id, total: fullOrders[0].total, items: fullOrders[0].items.map((i: any) => `${i.quantity}x ${i.name} (${i.dish_id})`) } : null,
+    transcript: turns.map((t) => ({
+      user: t.user,
+      tools: t.tools.map((x) => `${x.name}(${JSON.stringify(x.args)}) → ${x.blocked ? "blocked" : x.ok ? "ok" : "error"}`),
+      reply: t.text,
+    })),
     ...(error ? { error } : {}),
   };
 }
@@ -333,7 +365,8 @@ function markdown(results: IntentResult[], meta: Record<string, string | number>
   const lines = [
     `## Eval results`,
     ``,
-    `Model \`${meta.model}\` · ${meta.date} · ${n} intents run end to end (Genie → MCP → commerce API).`,
+    `Model \`${meta.model}\` · ${meta.date} · ${n} intents run end to end (Genie → MCP → commerce API).` +
+      (meta.rerun ? ` Re-run on their own and merged (\`--merge\`) after a dropped connection: ${meta.rerun}.` : ""),
     ``,
     `| Metric | Value |`,
     `|---|---|`,
@@ -376,7 +409,7 @@ async function main() {
       await db.close();
     };
   }
-  console.log(`Running ${selected.length} intents against ${base} with ${config.geminiModel}\n`);
+  console.log(`Running ${selected.length} intents against ${base} with ${config.geminiModels.join(" → ")}\n`);
   const results: IntentResult[] = [];
   for (const intent of selected) {
     process.stdout.write(`#${String(intent.id).padStart(2)} ${intent.text.slice(0, 60).padEnd(60)} `);
@@ -386,7 +419,7 @@ async function main() {
     } catch (e) {
       r = {
         id: intent.id, text: intent.text, city: intent.profile.city, success: false, checks: [], violations: [], turns: 0, tool_calls: 0,
-        llm_calls: 0, latency_ms: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, final_reply: "", ordered: null,
+        llm_calls: 0, latency_ms: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, models: [], final_reply: "", ordered: null,
         error: e instanceof Error ? e.message : String(e),
       };
     }
@@ -399,10 +432,25 @@ async function main() {
   }
   await stop();
 
-  const meta = { model: config.geminiModel, date: new Date().toISOString().slice(0, 10) };
+  // --merge: replace these intents in the last report instead of starting a new one, and say so.
+  let all = results;
+  let rerun: number[] = [];
+  const latestJson = path.join(outDir, "latest.json");
+  if (process.argv.includes("--merge") && fs.existsSync(latestJson)) {
+    const prev = JSON.parse(fs.readFileSync(latestJson, "utf8")) as { results: IntentResult[]; rerun?: number[] };
+    const ids = new Set(results.map((r) => r.id));
+    all = [...prev.results.filter((r) => !ids.has(r.id)), ...results].sort((a, b) => a.id - b.id);
+    rerun = [...new Set([...(prev.rerun ?? []), ...ids])].sort((a, b) => a - b);
+  }
+  const used = [...new Set(all.flatMap((r) => r.models ?? []))];
+  const meta = {
+    model: used.length ? used.join(", ") : config.geminiModel,
+    date: new Date().toISOString().slice(0, 10),
+    ...(rerun.length ? { rerun: rerun.map((id) => `#${id}`).join(", ") } : {}),
+  };
   fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(path.join(outDir, "latest.json"), JSON.stringify({ ...meta, results }, null, 2));
-  const md = markdown(results, meta);
+  fs.writeFileSync(latestJson, JSON.stringify({ ...meta, rerun, results: all }, null, 2));
+  const md = markdown(all, meta);
   fs.writeFileSync(path.join(outDir, "latest.md"), md + "\n");
   console.log("\n" + md.split("\n").slice(0, 14).join("\n"));
   console.log(`\nFull results: server/evals/results/latest.md and latest.json`);

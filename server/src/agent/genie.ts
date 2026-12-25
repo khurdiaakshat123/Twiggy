@@ -2,12 +2,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { config } from "../config.js";
 import type { Db } from "../db.js";
-import { usualOrder, viewCart } from "../domain/commerce.js";
+import { getCatalog, usualOrder, viewCart } from "../domain/commerce.js";
 import { randomId, type User } from "../domain/rules.js";
 import { createToken } from "../domain/users.js";
 import { type FunctionDeclaration, type GeminiContent, type GeminiPart, streamGemini, toFunctionDeclaration } from "./gemini.js";
 import {
-  type PendingConfirmation, type SessionConstraints, applyTurnConstraints, isAffirmative, mergeSession, placeOrderGate,
+  type PendingConfirmation, type SessionConstraints, applyPriceCap, applyTurnConstraints, buildFoodVocabulary, isAffirmative,
+  isVagueRequest, mergeSession, overLimitError, placeOrderGate,
 } from "./guards.js";
 import { buildSystemPrompt } from "./prompt.js";
 
@@ -36,6 +37,8 @@ export interface TurnStats {
   output_tokens: number;
   latency_ms: number;
   cost_usd: number;
+  /** Models that answered in this turn (more than one if a fallback kicked in). */
+  models: string[];
 }
 
 export interface GenieState {
@@ -44,7 +47,7 @@ export interface GenieState {
   pending: PendingConfirmation | null;
   session: SessionConstraints;
   turn: number;
-  totals: Omit<TurnStats, "latency_ms">;
+  totals: Omit<TurnStats, "latency_ms" | "models">;
 }
 
 export type GenieEvent =
@@ -59,6 +62,25 @@ export type GenieEvent =
   | { type: "error"; message: string };
 
 const CART_TOOLS = new Set(["add_to_cart", "update_cart_item", "clear_cart"]);
+
+const vocabularies = new WeakMap<object, Set<string>>();
+async function foodVocabulary(db: Db): Promise<Set<string>> {
+  const catalog = await getCatalog(db);
+  let vocab = vocabularies.get(catalog);
+  if (!vocab) {
+    vocab = buildFoodVocabulary(
+      [...catalog.dishes.values()].map((d) => d.name),
+      [...catalog.restaurants.values()].map((r) => r.cuisine),
+    );
+    vocabularies.set(catalog, vocab);
+  }
+  return vocab;
+}
+
+const VAGUE_HINT = `
+
+## This turn
+The user's first message names no dish, cuisine, meal, price or diet, so it is too vague to act on. Do not search or add anything yet. Ask exactly one short clarifying question that offers 2 or 3 concrete options suited to the time of day (for example a cuisine, a dish type and a price range).`;
 const TIGHTEN_TOOLS = new Set(["search_restaurants", "get_menu", "add_to_cart", "update_cart_item", "preview_order"]);
 
 function freshState(): GenieState {
@@ -199,7 +221,7 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
   });
   await client.connect(transport);
 
-  const stats: TurnStats = { llm_calls: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, latency_ms: 0, cost_usd: 0 };
+  const stats: TurnStats = { llm_calls: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, latency_ms: 0, cost_usd: 0, models: [] };
   const traces: ToolTrace[] = [];
   let finalText = "";
 
@@ -210,6 +232,9 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
     }
     const ctx = { db, user };
     const usual = await usualOrder(ctx);
+    // A vague first request gets one clarifying question: that step runs without tools.
+    const vague =
+      state.turn === 1 && !state.pending && (await viewCart(ctx)).items.length === 0 && isVagueRequest(opts.message, await foodVocabulary(db));
 
     for (let step = 0; step < config.agentMaxSteps; step++) {
       const cart = await viewCart(ctx);
@@ -225,10 +250,10 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
       let stepText = "";
       const r = await streamGemini({
         apiKey: config.geminiApiKey,
-        model: config.geminiModel,
-        system,
+        model: config.geminiModels,
+        system: vague && step === 0 ? system + VAGUE_HINT : system,
         contents: state.history,
-        tools: toolCache,
+        tools: vague && step === 0 ? undefined : toolCache,
         signal: opts.signal,
         onText: (delta) => {
           if (!stepText && finalText) emit({ type: "text", delta: "\n\n" });
@@ -237,6 +262,7 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
         },
       });
       stats.llm_calls++;
+      if (!stats.models.includes(r.model)) stats.models.push(r.model);
       stats.input_tokens += r.usage.input;
       stats.output_tokens += r.usage.output + r.usage.thoughts;
       if (stepText) finalText += (finalText ? "\n\n" : "") + stepText;
@@ -249,6 +275,7 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
         const id = randomId("T", 6);
         let args: Record<string, unknown> = { ...(call.args ?? {}) };
         if (TIGHTEN_TOOLS.has(call.name)) args = applyTurnConstraints(args, turnConstraints);
+        if (call.name === "search_restaurants") args = applyPriceCap(args, turnConstraints.maxTotal);
         emit({ type: "tool_call", id, name: call.name, args });
         const t0 = Date.now();
         let ok = false;
@@ -256,7 +283,19 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
         let data: Record<string, unknown>;
 
         const gate = call.name === "place_order" ? placeOrderGate(state.pending, args) : null;
-        if (gate && !gate.allowed) {
+        // The user's stated price limit is a hard limit for previews and orders.
+        const limit = turnConstraints.maxTotal;
+        let overLimit: ReturnType<typeof overLimitError> | null = null;
+        if (limit && call.name === "preview_order") {
+          const total = (await viewCart(ctx)).total;
+          if (total > limit) overLimit = overLimitError(total, limit);
+        } else if (limit && call.name === "place_order" && state.pending && state.pending.total > limit) {
+          overLimit = overLimitError(state.pending.total, limit);
+        }
+        if (overLimit) {
+          blocked = true;
+          data = overLimit;
+        } else if (gate && !gate.allowed) {
           blocked = true;
           data = gate.error;
         } else {
@@ -286,6 +325,7 @@ export async function runGenieTurn(opts: RunTurnOptions): Promise<TurnResult> {
         }
         if (ok && call.name === "place_order") {
           state.pending = null;
+          state.session.maxTotal = undefined; // a limit applies to one order
           emit({ type: "order", order: data });
           emit({ type: "cart", cart: await viewCart(ctx) });
         }

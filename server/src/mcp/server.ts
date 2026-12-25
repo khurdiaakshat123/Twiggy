@@ -175,6 +175,8 @@ export function createMcpServer(db: Db, user: User): McpServer {
         }),
         name_matches_in_other_cities: z.array(z.looseObject({ id: z.string(), name: z.string(), city: z.string() })).optional(),
         available_cuisines_in_city: z.array(z.string()).optional().describe("Present when nothing matched: cuisines this city does offer."),
+        empty_reason: z.string().optional().describe("Present when nothing fits the price or time limit: why, and what the closest option costs or takes."),
+        closest_options: z.array(z.looseObject({})).optional().describe("Present with empty_reason: the cheapest (or fastest) dishes that fit everything except that limit."),
         note: z.string(),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },

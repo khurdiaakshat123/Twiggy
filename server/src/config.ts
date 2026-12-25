@@ -21,6 +21,11 @@ function bool(name: string, fallback: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(v.toLowerCase());
 }
 
+const GEMINI_MODELS = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-latest,gemini-3-flash-preview")
+  .split(",")
+  .map((m) => m.trim())
+  .filter(Boolean);
+
 export const config = {
   port: num("PORT", 3000),
   publicUrl: process.env.PUBLIC_URL || `http://localhost:${num("PORT", 3000)}`,
@@ -30,7 +35,9 @@ export const config = {
   webDist: path.join(REPO_ROOT, "web", "dist"),
 
   geminiApiKey: process.env.GEMINI_API_KEY || "",
-  geminiModel: process.env.GEMINI_MODEL || "gemini-flash-latest",
+  // Comma-separated fallback list: the next model is used when one is overloaded, out of quota or retired.
+  geminiModels: GEMINI_MODELS,
+  geminiModel: GEMINI_MODELS[0],
   // USD per 1M tokens, used for the cost estimate in evals (free tier is $0 actual).
   priceInputPerM: num("GEMINI_INPUT_PRICE_PER_M", 0.3),
   priceOutputPerM: num("GEMINI_OUTPUT_PRICE_PER_M", 2.5),
