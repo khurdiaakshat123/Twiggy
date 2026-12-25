@@ -26,6 +26,10 @@ function postgresDb(url: string): Db {
     ssl: /sslmode=require|neon\.tech|supabase/.test(url) ? { rejectUnauthorized: false } : undefined,
     max: 10,
   });
+  // Hosted Postgres (Neon, Supabase) closes idle connections. Without a listener that error
+  // would crash the process; the pool drops the dead connection and opens a new one when needed.
+  const onLost = (e: Error) => console.warn(`[db] connection lost: ${e.message}`);
+  pool.on("error", onLost);
   return {
     kind: "postgres",
     async query(sql, params = []) {
@@ -37,6 +41,8 @@ function postgresDb(url: string): Db {
     },
     async tx(fn) {
       const client = await pool.connect();
+      client.on("error", onLost); // the pool's listener doesn't cover checked-out clients
+      let broken: Error | undefined;
       try {
         await client.query("BEGIN");
         const out = await fn({
@@ -45,10 +51,13 @@ function postgresDb(url: string): Db {
         await client.query("COMMIT");
         return out;
       } catch (e) {
-        await client.query("ROLLBACK");
+        await client.query("ROLLBACK").catch((err: Error) => {
+          broken = err;
+        });
         throw e;
       } finally {
-        client.release();
+        client.removeListener("error", onLost);
+        client.release(broken); // a client that can't roll back is discarded, not reused
       }
     },
     async close() {

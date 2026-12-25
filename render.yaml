@@ -4,6 +4,7 @@ services:
     name: twiggy
     runtime: node
     plan: free
+    region: singapore # keep it next to the database; Render cannot change this later
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health

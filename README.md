@@ -262,7 +262,7 @@ npm test
 
 The repo includes a Render blueprint (`render.yaml`) and a `Dockerfile` (Railway, Fly.io, any container host).
 
-1. Create a Postgres database (Neon free tier works) and copy its connection string.
+1. Create a Postgres database (Neon free tier works) and copy its connection string. Pick Singapore, or change `region` in `render.yaml` to match: Render fixes the region when the service is created.
 2. On Render: *New → Blueprint*, pick this repo, set `GEMINI_API_KEY`, `DATABASE_URL` and `PUBLIC_URL` (e.g. `https://twiggy.onrender.com`).
 3. MCP endpoint: `https://<your-host>/mcp`; test tokens: `POST https://<your-host>/api/eval/token`.
 
